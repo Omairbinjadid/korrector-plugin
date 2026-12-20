@@ -1,37 +1,45 @@
 (() => {
+  // Korrektor for Kettu - works like the browser extension:
+  // a row of messages from the same person (until someone else talks) is sent to the server as ONE text,
+  // the corrected words are cut back into the single messages, changed words are shown bold + underlined.
+ 
   // ---- settings (edit here) ----
   const SERVER = "https://fedora.tail6838a9.ts.net/correct";
   const TIMEOUT_MS = 10000;   // max wait for the server: 10s
-  const MAX_LEN = 1000;
-  const DEBUG = true;         // shows small toasts about what the batching does (set false when done testing)
+  const MAX_LEN = 1000;       // longest single message that gets corrected
+  const GROUP_MAX = 10;       // max messages sent together in one request
+  const MAX_JOINED = 4000;    // max characters per request
   const DOUBLE_TAP_MS = 450;  // two taps on the same message within this time = show original
+  const DEBUG = true;         // the first 3 requests show a popup with what was sent / received
  
   const { findByName, findByProps, findByStoreName } = vendetta.metro;
-  let MessageStore = null;
-  try { MessageStore = findByStoreName("MessageStore"); } catch (e) {}
   const { before, after } = vendetta.patcher;
   const { FluxDispatcher, React, ReactNative } = vendetta.metro.common;
+ 
+  let MessageStore = null;
+  try { MessageStore = findByStoreName("MessageStore"); } catch (e) {}
+  if (!MessageStore) { try { MessageStore = findByProps("getMessages", "getMessage"); } catch (e) {} }
  
   // skip messages with mentions, custom emoji, links, code (server would mangle them)
   const SKIP = /<[@#:a\/][^>]*>|https?:\/\/|`|@everyone|@here/;
   const eligible = (t) =>
     typeof t === "string" && t.length >= 3 && t.length <= MAX_LEN &&
-    /[A-Za-z\u00C0-\u00FF]{2}/.test(t) && !SKIP.test(t);
+    /[A-Za-z\u00C0-\u00FF]{2}/.test(t) && !SKIP.test(t) && !/\n/.test(t);
  
-  const cache = new Map();    // original text -> info
-  const fixes = new Map();    // message id -> { orig, info }
-  const pending = new Set();  // message ids being requested
-  const bcache = new Map();   // joined multi-message text -> corrected lines
+  const cache = new Map();    // text sent -> server reply
+  const fixes = new Map();    // message id -> { orig, info, key }
+  const log = new Map();      // channel id -> Map(message id -> { id, aid, orig, channel_id, guild_id })
+  const inflight = new Set(); // request keys being sent right now
+  const tried = new Set();    // message ids already looked at by the render fallback
   let failUntil = 0;
   let warned = false;
+  let dbgCount = 0;
   let lastTap = { id: null, t: 0 };
   const patches = [];
  
   function toast(text) {
     try { vendetta.ui.toasts.showToast(text); } catch (e) {}
   }
- 
-  // debug popup that stays until you tap OK (toasts vanish too fast to read)
   function debugAlert(text) {
     try {
       vendetta.ui.alerts.showConfirmationAlert({
@@ -40,12 +48,15 @@
     } catch (e) { toast(text); }
   }
  
-  // bold + underline in Discord's own markdown (words with markdown chars are left alone)
+  const cmpId = (a, b) => (a.length !== b.length ? a.length - b.length : a < b ? -1 : a > b ? 1 : 0);
+  const words = (s) => s.trim().split(/\s+/).filter(Boolean);
+ 
+  // ---- bold + underline in Discord's own markdown (words with markdown chars are left alone) ----
   const highlightWord = (w) => (/[_*~|\\]/.test(w) ? w : "__**" + w + "**__");
  
   // ---- diff: which words changed? ----
   function analyse(orig, plain) {
-    const a = orig.trim().split(/\s+/).filter(Boolean);
+    const a = words(orig);
     const parts = plain.split(/(\s+)/);
     const b = parts.filter((p) => p && !/^\s+$/.test(p));
     const n = a.length, m = b.length;
@@ -74,6 +85,15 @@
     return { a, b, sameA, sameB, shown, plain };
   }
  
+  function makeInfo(orig, fixedText) {
+    fixedText = (fixedText || "").trim() || orig.trim();
+    if (fixedText === orig.trim()) return { shown: orig, changed: false, plain: orig };
+    const info = analyse(orig, fixedText);
+    info.changed = true;
+    return info;
+  }
+ 
+  // ---- server ----
   async function ask(text) {
     const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = setTimeout(() => ctl && ctl.abort(), TIMEOUT_MS);
@@ -93,25 +113,29 @@
     }
   }
  
-  function makeInfo(orig, fixedText) {
-    fixedText = (fixedText || "").trim() || orig;
-    if (fixedText === orig) return { shown: orig, changed: false };
-    const info = analyse(orig, fixedText);
-    info.changed = true;
-    return info;
+  // text -> corrected text (cached); null = server problem
+  async function getText(text) {
+    if (cache.has(text)) return cache.get(text);
+    if (Date.now() < failUntil) return null;
+    try {
+      const reply = await ask(text);
+      cache.set(text, reply);
+      if (cache.size > 3000) cache.delete(cache.keys().next().value);
+      return reply;
+    } catch (e) {
+      failUntil = Date.now() + 15000;
+      console.log("[Korrektor] server error", String(e));
+      if (!warned) { warned = true; toast("Korrektor: server not reachable"); }
+      return null;
+    }
   }
  
-  // push the marked-up text into Discord's store so it re-parses the markdown
-  function rerender(msg, shownText) {
+  // write the marked-up text into Discord's store so it re-parses the markdown
+  function rerender(it, shownText) {
     try {
       FluxDispatcher.dispatch({
         type: "MESSAGE_UPDATE",
-        message: {
-          id: msg.id,
-          channel_id: msg.channel_id || msg.channelId,
-          guild_id: msg.guild_id || msg.guildId,
-          content: shownText,
-        },
+        message: { id: it.id, channel_id: it.channel_id, guild_id: it.guild_id, content: shownText },
         log_edit: false,
       });
     } catch (e) {
@@ -119,236 +143,128 @@
     }
   }
  
-  function request(msg) {
-    const id = msg.id;
-    const orig = msg.content;
-    if (!id || pending.has(id) || Date.now() < failUntil) return;
-    pending.add(id);
-    ask(orig)
-      .then((fixedText) => {
-        const info = makeInfo(orig, fixedText);
-        cache.set(orig, info);
-        if (cache.size > 2000) cache.delete(cache.keys().next().value);
-        const prev = fixes.get(id);
-        if (prev && prev.n) return; // a row request already decided this message
-        fixes.set(id, { orig, info });
-        if (info.changed) rerender(msg, info.shown);
-      })
-      .catch((e) => {
-        failUntil = Date.now() + 15000;
-        console.log("[Korrektor] server error", String(e));
-        if (!warned) { warned = true; toast("Korrektor: server not reachable"); }
-      })
-      .finally(() => pending.delete(id));
-  }
- 
-  // ---- context: earlier messages in a row from the same person ("der" + "auto") ----
-  const MAX_CONTEXT = 100;      // how many earlier messages of the same person to send along (whole row)
-  const CONTEXT_WINDOW_MS = Infinity; // no time limit: a row from one person counts as one text until someone else writes
-  const runs = new Map();       // channel id -> { aid, items } : the current row of messages from one person
-  const DEBOUNCE_MS = 700;      // live messages: wait this long after the last message of a row, then send the row once
-  const rowTimers = new Map();  // first message id of a row -> timer
-  const cmpId = (a, b) => (a.length !== b.length ? a.length - b.length : a < b ? -1 : a > b ? 1 : 0);
-  const timeOf = (m) => { try { const t = new Date(m.timestamp).getTime(); return isNaN(t) ? null : t; } catch (e) { return null; } };
- 
-  function priorsOf(msg, channelId, extra) {
+  // ---- message log: every message we see, with its ORIGINAL text ----
+  function record(msg, channelId) {
+    if (!msg || !msg.id || typeof msg.content !== "string") return null;
+    // your own messages arrive twice: a temporary copy while sending, then the real one
+    if (msg.state === "SENDING" || msg.state === "SEND_FAILED" || (msg.nonce && msg.id === msg.nonce)) return null;
     const cid = msg.channel_id || msg.channelId || channelId;
-    const aid = msg.author && msg.author.id;
-    if (!cid || !aid || /\n/.test(msg.content)) return [];
-    const all = new Map();
-    try {
-      const col = MessageStore && MessageStore.getMessages(cid);
-      const arr = col ? (col.toArray ? col.toArray() : col._array || []) : [];
-      arr.forEach((m) => all.set(m.id, m));
-    } catch (e) {}
-    (extra || []).forEach((m) => { if (m && m.id) all.set(m.id, m); });
-    const list = Array.from(all.values())
-      .filter((m) => cmpId(m.id, msg.id) < 0)
-      .sort((x, y) => cmpId(y.id, x.id));
-    const tMsg = timeOf(msg);
-    const out = [];
-    for (const m of list) {
-      if (!(m.author && m.author.id === aid)) break;
-      const f = fixes.get(m.id);
-      const orig = f ? f.orig : m.content;
-      if (!eligible(orig) || /\n/.test(orig)) break;
-      const tm = timeOf(m);
-      if (tMsg !== null && tm !== null && Math.abs(tMsg - tm) > CONTEXT_WINDOW_MS) break;
-      out.unshift({ id: m.id, orig, channel_id: cid, guild_id: m.guild_id || m.guildId || msg.guild_id || msg.guildId });
-      if (out.length >= MAX_CONTEXT) break;
-    }
-    return out;
-  }
- 
-  // apply corrected lines to the messages of one batch
-  // onlyLast: update just the newest message (used when the reply could not be split)
-  function applyBatch(items, lines, onlyLast, rawMsg, sync) {
-    const n = onlyLast ? 1 : items.length;
-    items.forEach((it, i) => {
-      const cur = i === items.length - 1;
-      if (onlyLast && !cur) return;
-      const prev = fixes.get(it.id);
-      if (prev && (prev.n || 0) > n) return; // a batch with more context already decided this message
-      const info = makeInfo(it.orig, lines[i]);
-      const prevShown = prev ? prev.info.shown : it.orig;
-      fixes.set(it.id, { orig: it.orig, info, n });
-      if (cur && sync) {
-        if (info.changed) rawMsg.content = info.shown;
-      } else if (info.shown !== prevShown) {
-        rerender(it, info.shown);
-      }
-    });
-  }
- 
-  // cut the corrected text back into one piece per message, using each message's word count
-  function splitByWordCount(items, corrected) {
-    const words = corrected.trim().split(/\s+/).filter(Boolean);
-    const counts = items.map((it) => it.orig.trim().split(/\s+/).filter(Boolean).length);
-    if (words.length !== counts.reduce((a, b) => a + b, 0)) return null;
-    const out = [];
-    let idx = 0;
-    for (const c of counts) { out.push(words.slice(idx, idx + c).join(" ")); idx += c; }
-    return out;
-  }
- 
-  async function requestBatch(msg, items, live, key) {
-    if (!msg.id || pending.has(msg.id) || Date.now() < failUntil) return;
-    pending.add(msg.id);
-    try {
-      // joined with spaces so the server reads "der auto" as one phrase
-      const sent = items.map((i) => i.orig.trim()).join(" ");
-      const out = await ask(sent);
-      if (DEBUG) debugAlert("path: " + (live ? "live" : "render") + "\nmessages in row: " + items.length + "\nsent: " + sent + "\ngot: " + out);
-      const lines = splitByWordCount(items, out);
-      if (lines) {
-        bcache.set(key, lines);
-        if (bcache.size > 500) bcache.delete(bcache.keys().next().value);
-        applyBatch(items, lines, false, null, false);
-      } else {
-        // word count changed, can't split reliably: fix only this message on its own
-        console.log("[Korrektor] word count changed, using single message");
-        const single = await ask(msg.content);
-        const only = items.map((it, i) => (i === items.length - 1 ? single : it.orig));
-        applyBatch(items, only, true, null, false);
-      }
-    } catch (e) {
-      failUntil = Date.now() + 15000;
-      console.log("[Korrektor] server error", String(e));
-      if (!warned) { warned = true; toast("Korrektor: server not reachable"); }
-    } finally {
-      pending.delete(msg.id);
-    }
-  }
- 
-  function handleBatch(msg, priors, channelId, live) {
-    const items = priors.concat([{
-      id: msg.id, orig: msg.content,
-      channel_id: msg.channel_id || msg.channelId || channelId,
-      guild_id: msg.guild_id || msg.guildId,
-    }]);
-    const key = items.map((i) => i.orig).join("\n");
-    const lines = bcache.get(key);
-    if (lines) applyBatch(items, lines, false, msg, true);
-    else if (live) scheduleBatch(msg, items, key);
-    else requestBatch(msg, items, live, key);
-  }
- 
-  // live messages: one request per row, sent after a short pause instead of one per message
-  function scheduleBatch(msg, items, key) {
-    const rowKey = items[0].id;
-    const old = rowTimers.get(rowKey);
-    if (old) clearTimeout(old);
-    const last = { id: msg.id, content: msg.content };
-    rowTimers.set(rowKey, setTimeout(() => {
-      rowTimers.delete(rowKey);
-      requestBatch(last, items, true, key);
-    }, DEBOUNCE_MS));
-  }
- 
-  // loaded history: group each row of messages from one person and send it as one text
-  function processHistory(messages, channelId) {
-    const sorted = messages.filter((m) => m && m.id).sort((x, y) => cmpId(x.id, y.id));
-    let run = [];
-    const flush = () => {
-      for (let s = 0; s < run.length; s += MAX_CONTEXT + 1) {
-        const chunk = run.slice(s, s + MAX_CONTEXT + 1);
-        if (chunk.length === 1) { processRawMessage(chunk[0].msg, channelId, null, false); continue; }
-        if (chunk.every((it) => fixes.has(it.id))) {
-          chunk.forEach((it) => processRawMessage(it.msg, channelId, null, false));
-          continue;
-        }
-        const key = chunk.map((it) => it.orig).join("\n");
-        const lines = bcache.get(key);
-        if (lines) {
-          chunk.forEach((it, i) => {
-            const info = makeInfo(it.orig, lines[i]);
-            fixes.set(it.id, { orig: it.orig, info, n: chunk.length });
-            if (info.changed) it.msg.content = info.shown;
-          });
-        } else {
-          const last = chunk[chunk.length - 1];
-          requestBatch({ id: last.id, content: last.orig }, chunk, true, key);
-        }
-      }
-      run = [];
-    };
-    for (const m of sorted) {
-      const f = fixes.get(m.id);
-      const orig = f ? f.orig : m.content;
-      const aid = m.author && m.author.id;
-      const ok = typeof orig === "string" && eligible(orig) && !/\n/.test(orig);
-      if (!ok || (run.length && run[0].aid !== aid)) flush();
-      if (!ok) continue;
-      run.push({ msg: m, id: m.id, aid, orig, channel_id: m.channel_id || m.channelId || channelId, guild_id: m.guild_id || m.guildId });
-    }
-    flush();
-  }
- 
-  // ---- runs on raw messages BEFORE Discord parses their markdown ----
-  function processRawMessage(msg, channelId, extra, live) {
-    if (!msg || typeof msg.content !== "string" || !msg.id) return;
-    // your own messages arrive twice: first a temporary copy while sending, then the real one. Ignore the copy.
-    if (msg.state === "SENDING" || msg.state === "SEND_FAILED" || (msg.nonce && msg.id === msg.nonce)) return;
- 
-    // track the current row of messages from one person (works without MessageStore)
-    let runPriors = null;
-    if (live) {
-      const cid = msg.channel_id || msg.channelId || channelId;
-      const aid = msg.author && msg.author.id;
-      let run = runs.get(cid);
-      if (!run || run.aid !== aid) { run = { aid, items: [] }; runs.set(cid, run); }
-      runPriors = run.items.slice(-MAX_CONTEXT);
-      if (eligible(msg.content) && !/\n/.test(msg.content) && !run.items.some((i) => i.id === msg.id)) {
-        run.items.push({ id: msg.id, orig: msg.content, channel_id: cid, guild_id: msg.guild_id || msg.guildId });
-        if (run.items.length > 150) run.items.shift();
-      }
-    }
- 
+    if (!cid) return null;
+    let ch = log.get(cid);
+    if (!ch) { ch = new Map(); log.set(cid, ch); }
+    const prevEntry = ch.get(msg.id);
+    const aid = (msg.author && msg.author.id) || (prevEntry && prevEntry.aid);
+    if (!aid) return null;
+    let orig = msg.content;
     const e = fixes.get(msg.id);
     if (e) {
       if (msg.content === e.orig || msg.content === e.info.shown) {
-        if (e.info.changed) msg.content = e.info.shown;
-        return;
+        orig = e.orig;
+        if (e.info.changed) msg.content = e.info.shown; // keep showing the corrected text
+      } else {
+        fixes.delete(msg.id); // message was really edited -> check again
       }
-      fixes.delete(msg.id); // message was really edited -> check again
     }
-    if (!eligible(msg.content)) return;
-    const priors = runPriors && runPriors.length ? runPriors : priorsOf(msg, channelId, extra);
-    if (priors.length) { handleBatch(msg, priors, channelId, !!live); return; }
-    if (DEBUG && live) toast("no earlier messages found for context");
-    const c = cache.get(msg.content);
-    if (c !== undefined) {
-      fixes.set(msg.id, { orig: msg.content, info: c });
-      if (c.changed) msg.content = c.shown;
+    ch.set(msg.id, { id: msg.id, aid, orig, channel_id: cid, guild_id: msg.guild_id || msg.guildId || (prevEntry && prevEntry.guild_id) });
+    if (ch.size > 300) ch.delete(ch.keys().next().value);
+    return cid;
+  }
+ 
+  // ---- the row of messages from one person that contains message `id` ----
+  function rowItems(id, cid) {
+    const all = new Map(log.get(cid) || []);
+    try {
+      const col = MessageStore && MessageStore.getMessages(cid);
+      const arr = col ? (col.toArray ? col.toArray() : col._array || []) : [];
+      arr.forEach((m) => {
+        if (!m || !m.id || all.has(m.id) || !m.author || typeof m.content !== "string" || m.state === "SENDING") return;
+        all.set(m.id, { id: m.id, aid: m.author.id, orig: m.content, channel_id: cid, guild_id: m.guild_id || m.guildId });
+      });
+    } catch (e) {}
+    const list = Array.from(all.values()).sort((x, y) => cmpId(x.id, y.id));
+    const idx = list.findIndex((m) => m.id === id);
+    if (idx < 0) return null;
+    const aid = list[idx].aid;
+    const ok = (m) => m.aid === aid && eligible(m.orig);
+    if (!ok(list[idx])) return null;
+    let s = idx, e = idx;
+    while (s > 0 && ok(list[s - 1])) s--;
+    while (e < list.length - 1 && ok(list[e + 1])) e++;
+    const from = Math.floor((idx - s) / GROUP_MAX) * GROUP_MAX;
+    return list.slice(s + from, s + from + GROUP_MAX);
+  }
+  const keyOf = (items) => items.map((i) => i.orig.trim()).join(" ");
+ 
+  function apply(it, text, key) {
+    const info = makeInfo(it.orig, text);
+    const prev = fixes.get(it.id);
+    const prevShown = prev ? prev.info.shown : it.orig;
+    fixes.set(it.id, { orig: it.orig, info, key });
+    if (info.shown !== prevShown) rerender(it, info.shown);
+  }
+ 
+  function splitLines(reply, n) {
+    const clean = reply.replace(/\r/g, "");
+    let parts = clean.replace(/\n+$/, "").split("\n");
+    if (parts.length === n) return parts;
+    parts = clean.split("\n").filter((l) => l.trim());
+    return parts.length === n ? parts : null;
+  }
+ 
+  async function execute(job) {
+    const { key, items } = job;
+    const reply = await getText(key);
+    if (reply === null) return;
+    if (DEBUG && dbgCount < 3) {
+      dbgCount++;
+      debugAlert("messages in row: " + items.length + "\nsent: " + key + "\ngot: " + reply);
+    }
+    // the row may have grown while we waited: a newer request will handle it
+    const last = items[items.length - 1];
+    const cur = rowItems(last.id, last.channel_id);
+    if (!cur || keyOf(cur) !== key) return;
+ 
+    if (items.length === 1) { apply(items[0], reply, key); return; }
+ 
+    // 1) split the corrected text back into messages by word count
+    const counts = items.map((i) => words(i.orig).length);
+    const total = counts.reduce((a, b) => a + b, 0);
+    const toks = words(reply);
+    if (toks.length === total) {
+      let p = 0;
+      items.forEach((it, i) => {
+        apply(it, toks.slice(p, p + counts[i]).join(" "), key);
+        p += counts[i];
+      });
       return;
     }
-    request({
-      id: msg.id,
-      content: msg.content,
-      channel_id: msg.channel_id || msg.channelId || channelId,
-      guild_id: msg.guild_id || msg.guildId,
-    });
+    // 2) word count changed -> one message per line
+    const r2 = await getText(items.map((i) => i.orig.trim()).join("\n"));
+    const outs = r2 && splitLines(r2, items.length);
+    if (outs) { items.forEach((it, i) => apply(it, outs[i], key)); return; }
+    // 3) give up on context -> every message on its own
+    for (const it of items) {
+      const t = await getText(it.orig.trim());
+      if (t === null) return;
+      apply(it, t, key);
+    }
   }
+ 
+  function processRow(id, cid) {
+    const items = rowItems(id, cid);
+    if (!items) return;
+    const key = keyOf(items);
+    const jobs = items.length > 1 && key.length <= MAX_JOINED
+      ? [{ key, items }]
+      : items.map((i) => ({ key: i.orig.trim(), items: [i] }));
+    for (const job of jobs) {
+      const done = job.items.every((i) => { const f = fixes.get(i.id); return f && f.key === job.key; });
+      if (done || inflight.has(job.key)) continue;
+      inflight.add(job.key);
+      execute(job).catch((e) => console.log("[Korrektor] job failed", String(e))).finally(() => inflight.delete(job.key));
+    }
+  }
+  const schedule = (id, cid, ms) => setTimeout(() => { try { processRow(id, cid); } catch (e) {} }, ms || 30);
  
   // ---- the cute popup ----
   const C = {
@@ -359,7 +275,7 @@
     const { View, Text, TouchableOpacity } = ReactNative;
     const h = React.createElement;
     const info = e.info;
-    const words = (tokens, same, goodStyle) =>
+    const toks = (tokens, same, goodStyle) =>
       tokens.map((t, i) =>
         h(Text, { key: i }, h(Text, {
           style: same.has(i)
@@ -377,9 +293,9 @@
         h(Text, { style: { color: C.dim, fontSize: 20 } }, "\u00D7")),
       h(Text, { style: { color: C.pill, fontSize: 16, fontWeight: "700", textAlign: "center", marginBottom: 14 } }, "\u2727  original  \u2727"),
       label("you wrote"),
-      h(Text, { style: { fontSize: 16, lineHeight: 24, marginBottom: 16 } }, words(info.a, info.sameA, false)),
+      h(Text, { style: { fontSize: 16, lineHeight: 24, marginBottom: 16 } }, toks(info.a, info.sameA, false)),
       label("fixed \u2713"),
-      h(Text, { style: { fontSize: 16, lineHeight: 24, marginBottom: 18 } }, words(info.b, info.sameB, true)),
+      h(Text, { style: { fontSize: 16, lineHeight: 24, marginBottom: 18 } }, toks(info.b, info.sameB, true)),
       showCloseBtn !== false && h(TouchableOpacity, {
         onPress: close,
         style: { alignSelf: "center", backgroundColor: C.pill, borderRadius: 999, paddingVertical: 8, paddingHorizontal: 26 },
@@ -389,7 +305,6 @@
   function openCard(e) {
     const h = React.createElement;
     const plainText = "You wrote:\n" + e.orig + "\n\nFixed:\n" + e.info.plain;
- 
     // 1) the styled card inside Kettu's confirmation alert (stays until you tap ok)
     try {
       const alerts = vendetta.ui.alerts;
@@ -408,7 +323,6 @@
     } catch (x) {
       console.log("[Korrektor] styled alert failed", String(x));
     }
- 
     // 2) openAlert with the card (closes by itself after 10s)
     try {
       const AA = findByProps("openAlert", "dismissAlert");
@@ -420,8 +334,7 @@
     } catch (x) {
       console.log("[Korrektor] openAlert failed", String(x));
     }
- 
-    // 3) plain text alert: you wrote / fixed
+    // 3) plain text alert
     try {
       vendetta.ui.alerts.showConfirmationAlert({
         title: "Original vs fixed", content: plainText, confirmText: "OK", onConfirm: () => {}, isDismissable: true,
@@ -457,13 +370,11 @@
   }
   function patchDoubleTap() {
     const names = ["onTapMessage", "handleTapMessage", "tapMessage", "onPressMessage"];
-    const done = new Set();
     let count = 0;
     for (const fn of names) {
       let mod;
       try { mod = findByProps(fn); } catch (e) {}
-      if (!mod || typeof mod[fn] !== "function" || done.has(mod + fn)) continue;
-      done.add(mod + fn);
+      if (!mod || typeof mod[fn] !== "function") continue;
       count++;
       patches.push(before(fn, mod, (args) => { try { checkDoubleTap(idFromArgs(args)); } catch (x) {} }));
     }
@@ -495,6 +406,7 @@
                   if (!rows) return;
                   let idx = rows.findIndex(isCopy);
                   const tpl = idx >= 0 ? rows[idx] : rows.find(hasText);
+                  if (!tpl) return;
                   if (idx < 0) idx = -1; // no Copy row: put ours first
                   rows.splice(idx + 1, 0, React.cloneElement(tpl, {
                     key: "korrektor-original",
@@ -513,28 +425,47 @@
  
   return {
     onLoad() {
-      // 1) change the raw message before Discord parses its markdown
+      // watch Discord's own events: new messages, edits, loaded history, deletes
       patches.push(
         before("dispatch", FluxDispatcher, ([event]) => {
           try {
             if (!event || !event.type) return;
-            if ((event.type === "MESSAGE_CREATE" || event.type === "MESSAGE_UPDATE") && event.message) {
-              processRawMessage(event.message, event.channelId, null, event.type === "MESSAGE_CREATE");
-            } else if (event.type === "LOAD_MESSAGES_SUCCESS" && Array.isArray(event.messages)) {
-              processHistory(event.messages, event.channelId);
+            const t = event.type;
+            if ((t === "MESSAGE_CREATE" || t === "MESSAGE_UPDATE") && event.message) {
+              const cid = record(event.message, event.channelId);
+              if (cid) schedule(event.message.id, cid, 30);
+            } else if (t === "LOAD_MESSAGES_SUCCESS" && Array.isArray(event.messages)) {
+              const cids = [];
+              for (const m of event.messages) {
+                const cid = record(m, event.channelId);
+                if (cid) cids.push([m.id, cid]);
+              }
+              setTimeout(() => { for (const [id, cid] of cids) { try { processRow(id, cid); } catch (e) {} } }, 100);
+            } else if (t === "MESSAGE_DELETE" && event.id) {
+              const ch = log.get(event.channelId);
+              if (ch) ch.delete(event.id);
             }
           } catch (e) {}
         })
       );
  
-      // 2) fallback for messages that were already loaded before the plugin started
+      // messages that were already on screen before the plugin started
       try {
         const RowManager = findByName("RowManager");
         if (RowManager) {
           patches.push(
             before("generate", RowManager.prototype, ([data]) => {
-              if (!data || data.rowType !== 1 || !data.message) return;
-              try { processRawMessage(data.message); } catch (e) {}
+              const m = data && data.rowType === 1 && data.message;
+              if (!m || !m.id || typeof m.content !== "string") return;
+              try {
+                const e = fixes.get(m.id);
+                if (e && e.info.changed && m.content === e.orig) { m.content = e.info.shown; return; }
+                if (e || tried.has(m.id)) return;
+                tried.add(m.id);
+                if (tried.size > 5000) tried.delete(tried.keys().next().value);
+                const cid = record(m, m.channel_id || m.channelId);
+                if (cid) schedule(m.id, cid, 60);
+              } catch (x) {}
             })
           );
         }
@@ -543,18 +474,16 @@
       patchHoldMenu();
       patchDoubleTap();
       toast("Korrektor loaded");
-      if (DEBUG && !MessageStore) toast("Korrektor: MessageStore not found, no context possible");
+      if (!MessageStore) toast("Korrektor: MessageStore not found (only new messages get context)");
     },
     onUnload() {
       patches.forEach((u) => u());
       patches.length = 0;
       cache.clear();
-      bcache.clear();
-      rowTimers.forEach((t) => clearTimeout(t));
-      rowTimers.clear();
-      runs.clear();
       fixes.clear();
-      pending.clear();
+      log.clear();
+      inflight.clear();
+      tried.clear();
     },
   };
 })()
