@@ -278,6 +278,8 @@
   // ---- runs on raw messages BEFORE Discord parses their markdown ----
   function processRawMessage(msg, channelId, extra, live) {
     if (!msg || typeof msg.content !== "string" || !msg.id) return;
+    // your own messages arrive twice: first a temporary copy while sending, then the real one. Ignore the copy.
+    if (msg.state === "SENDING" || msg.state === "SEND_FAILED" || (msg.nonce && msg.id === msg.nonce)) return;
  
     // track the current row of messages from one person (works without MessageStore)
     let runPriors = null;
