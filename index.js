@@ -206,7 +206,6 @@
           if (key !== "MessageLongPressActionSheet") return;
           const e = entryOf(args && args.message);
           if (!e) return;
-          toast("Original: " + e.orig);
           if (!component || typeof component.then !== "function") return;
           component.then((instance) => {
             try {
