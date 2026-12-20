@@ -3,6 +3,6 @@
   "description": "Corrects German in Discord messages (display only) using your own corrector server.",
   "authors": [{ "name": "you" }],
   "main": "index.js",
-  "hash": "b9dcd6f32b8f1e8c8273e9f5e8354ba82482526ac76acca580f72ac6771dc249",
+  "hash": "9fc6f149cff859cd8947a0bfef76ab6ebcb68cfaf8c6fc5ff766756be1cc1c95",
   "vendetta": { "icon": "ic_message" }
 }

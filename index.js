@@ -3,6 +3,7 @@
   const SERVER = "https://fedora.tail6838a9.ts.net/correct";
   const TIMEOUT_MS = 8000;
   const MAX_LEN = 1000;
+  const SHOW_ORIGINAL = true; // tap the black bar under a corrected message to see what was written
 
   const { findByName } = vendetta.metro;
   const { before } = vendetta.patcher;
@@ -98,7 +99,10 @@
     ask(orig)
       .then((fixed) => {
         fixed = (fixed || "").trim() || orig;
-        if (fixed !== orig) fixed = mark(orig, fixed);
+        if (fixed !== orig) {
+          fixed = mark(orig, fixed);
+          if (SHOW_ORIGINAL && !/[|\n]/.test(orig)) fixed += "\n||" + orig + "||";
+        }
         cache.set(orig, fixed);
         if (cache.size > 2000) cache.delete(cache.keys().next().value);
         fixes.set(id, { orig, fixed });
