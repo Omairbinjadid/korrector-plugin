@@ -3,8 +3,7 @@
   const SERVER = "https://fedora.tail6838a9.ts.net/correct";
   const TIMEOUT_MS = 10000;   // max wait for the server: 10s
   const MAX_LEN = 1000;
-  const SHOW_ORIGINAL = false; // true = also add a tap-to-reveal black bar under each corrected message
-  const DOUBLE_TAP_MS = 400;   // two taps on the same message within this time = show original
+  const DOUBLE_TAP_MS = 450;  // two taps on the same message within this time = show original
  
   const { findByName, findByProps } = vendetta.metro;
   const { before, after } = vendetta.patcher;
@@ -28,9 +27,8 @@
     try { vendetta.ui.toasts.showToast(text); } catch (e) {}
   }
  
-  // real underline that does not depend on Discord's markdown:
-  // a combining low line (U+0332) after every character
-  const underline = (w) => Array.from(w).join("\u0332") + "\u0332";
+  // bold + underline in Discord's own markdown (words with markdown chars are left alone)
+  const highlightWord = (w) => (/[_*~|\\]/.test(w) ? w : "__**" + w + "**__");
  
   // ---- diff: which words changed? ----
   function analyse(orig, plain) {
@@ -52,14 +50,12 @@
         else j++;
       }
     }
-    // text shown in chat: changed words underlined
     let k = -1;
     const shown = parts
       .map((p) => {
         if (!p || /^\s+$/.test(p)) return p;
         k++;
-        if (sameB.has(k)) return p;
-        return underline(p);
+        return sameB.has(k) ? p : highlightWord(p);
       })
       .join("");
     return { a, b, sameA, sameB, shown, plain };
@@ -84,14 +80,24 @@
     }
   }
  
-  function rerender(msg) {
+  function makeInfo(orig, fixedText) {
+    fixedText = (fixedText || "").trim() || orig;
+    if (fixedText === orig) return { shown: orig, changed: false };
+    const info = analyse(orig, fixedText);
+    info.changed = true;
+    return info;
+  }
+ 
+  // push the marked-up text into Discord's store so it re-parses the markdown
+  function rerender(msg, shownText) {
     try {
       FluxDispatcher.dispatch({
         type: "MESSAGE_UPDATE",
         message: {
           id: msg.id,
-          channel_id: msg.channelId || msg.channel_id,
-          guild_id: msg.guildId || msg.guild_id,
+          channel_id: msg.channel_id || msg.channelId,
+          guild_id: msg.guild_id || msg.guildId,
+          content: shownText,
         },
         log_edit: false,
       });
@@ -100,19 +106,10 @@
     }
   }
  
-  function makeInfo(orig, fixedText) {
-    fixedText = (fixedText || "").trim() || orig;
-    if (fixedText === orig) return { shown: orig, changed: false };
-    const info = analyse(orig, fixedText);
-    info.changed = true;
-    if (SHOW_ORIGINAL && !/[|\n]/.test(orig)) info.shown += "\n||" + orig + "||";
-    return info;
-  }
- 
   function request(msg) {
     const id = msg.id;
     const orig = msg.content;
-    if (pending.has(id) || Date.now() < failUntil) return;
+    if (!id || pending.has(id) || Date.now() < failUntil) return;
     pending.add(id);
     ask(orig)
       .then((fixedText) => {
@@ -120,7 +117,7 @@
         cache.set(orig, info);
         if (cache.size > 2000) cache.delete(cache.keys().next().value);
         fixes.set(id, { orig, info });
-        if (info.changed) rerender(msg);
+        if (info.changed) rerender(msg, info.shown);
       })
       .catch((e) => {
         failUntil = Date.now() + 15000;
@@ -130,20 +127,30 @@
       .finally(() => pending.delete(id));
   }
  
-  function handle(msg) {
+  // ---- runs on raw messages BEFORE Discord parses their markdown ----
+  function processRawMessage(msg, channelId) {
+    if (!msg || typeof msg.content !== "string" || !msg.id) return;
     const e = fixes.get(msg.id);
-    if (e && (msg.content === e.orig || msg.content === e.info.shown)) {
-      if (msg.content !== e.info.shown) msg.content = e.info.shown; // display only
-      return;
+    if (e) {
+      if (msg.content === e.orig || msg.content === e.info.shown) {
+        if (e.info.changed) msg.content = e.info.shown;
+        return;
+      }
+      fixes.delete(msg.id); // message was really edited -> check again
     }
     if (!eligible(msg.content)) return;
     const c = cache.get(msg.content);
     if (c !== undefined) {
       fixes.set(msg.id, { orig: msg.content, info: c });
-      msg.content = c.shown;
+      if (c.changed) msg.content = c.shown;
       return;
     }
-    request(msg);
+    request({
+      id: msg.id,
+      content: msg.content,
+      channel_id: msg.channel_id || msg.channelId || channelId,
+      guild_id: msg.guild_id || msg.guildId,
+    });
   }
  
   // ---- the cute popup ----
@@ -203,43 +210,45 @@
   }
  
   // ---- double tap a corrected message -> original ----
-  // Looks for Discord's message-tap handler and watches for two taps on the same message.
+  function checkDoubleTap(id) {
+    if (!id || !fixes.has(id)) return;
+    const now = Date.now();
+    if (lastTap.id === id && now - lastTap.t < DOUBLE_TAP_MS) {
+      lastTap = { id: null, t: 0 };
+      const e = fixes.get(id);
+      if (e && e.info.changed) openCard(e);
+    } else {
+      lastTap = { id, t: now };
+    }
+  }
   function idFromArgs(args) {
     for (const a of args) {
       if (typeof a === "string" && fixes.has(a)) return a;
       if (a && a.message && a.message.id && fixes.has(a.message.id)) return a.message.id;
-      if (a && a.id && fixes.has(a.id)) return a.id;
       if (a && a.messageId && fixes.has(a.messageId)) return a.messageId;
+      if (a && a.id && fixes.has(a.id)) return a.id;
     }
     return null;
   }
   function patchDoubleTap() {
-    let mod;
-    try { mod = findByProps("onTapMessage"); } catch (e) {}
-    if (!mod) {
-      console.log("[Korrektor] onTapMessage not found, double tap disabled");
-      toast("Korrektor: double tap not available (use hold menu)");
-      return;
+    const names = ["onTapMessage", "handleTapMessage", "tapMessage", "onPressMessage"];
+    const done = new Set();
+    let count = 0;
+    for (const fn of names) {
+      let mod;
+      try { mod = findByProps(fn); } catch (e) {}
+      if (!mod || typeof mod[fn] !== "function" || done.has(mod + fn)) continue;
+      done.add(mod + fn);
+      count++;
+      patches.push(before(fn, mod, (args) => { try { checkDoubleTap(idFromArgs(args)); } catch (x) {} }));
     }
-    patches.push(
-      before("onTapMessage", mod, (args) => {
-        try {
-          const id = idFromArgs(args);
-          if (!id) return;
-          const now = Date.now();
-          if (lastTap.id === id && now - lastTap.t < DOUBLE_TAP_MS) {
-            lastTap = { id: null, t: 0 };
-            const e = fixes.get(id);
-            if (e && e.info.changed) openCard(e);
-          } else {
-            lastTap = { id, t: now };
-          }
-        } catch (x) {}
-      })
-    );
+    if (!count) {
+      console.log("[Korrektor] no tap handler found, double tap disabled");
+      toast("Korrektor: double tap not available (use hold menu)");
+    }
   }
  
-  // ---- hold menu: "Show original" row (backup way) ----
+  // ---- hold menu: "Show original" row ----
   function patchHoldMenu() {
     let Sheet;
     try { Sheet = findByProps("openLazy", "hideActionSheet"); } catch (e) {}
@@ -249,18 +258,20 @@
         try {
           if (key !== "MessageLongPressActionSheet") return;
           const e = entryOf(args && args.message);
-          if (!e) return;
-          if (!component || typeof component.then !== "function") return;
+          if (!e || !component || typeof component.then !== "function") return;
           component.then((instance) => {
             try {
               const unpatch = after("default", instance, (_, res) => {
                 try {
                   React.useEffect(() => () => { unpatch(); }, []);
+                  const hasText = (el) => el && el.props && (typeof el.props.label === "string" || typeof el.props.message === "string");
                   const isCopy = (el) => el && el.props && (el.props.message === "Copy Text" || el.props.label === "Copy Text");
-                  const rows = vendetta.utils.findInReactTree(res, (x) => Array.isArray(x) && x.some(isCopy));
+                  const rows = vendetta.utils.findInReactTree(res, (x) => Array.isArray(x) && x.some(hasText));
                   if (!rows) return;
-                  const idx = rows.findIndex(isCopy);
-                  rows.splice(idx + 1, 0, React.cloneElement(rows[idx], {
+                  let idx = rows.findIndex(isCopy);
+                  const tpl = idx >= 0 ? rows[idx] : rows.find(hasText);
+                  if (idx < 0) idx = -1; // no Copy row: put ours first
+                  rows.splice(idx + 1, 0, React.cloneElement(tpl, {
                     key: "korrektor-original",
                     message: "Show original",
                     label: "Show original",
@@ -277,21 +288,36 @@
  
   return {
     onLoad() {
-      const RowManager = findByName("RowManager");
-      if (!RowManager) {
-        console.log("[Korrektor] RowManager not found");
-        toast("Korrektor: could not hook messages");
-        return;
-      }
-      toast("Korrektor loaded");
-      patchHoldMenu();
-      patchDoubleTap();
+      // 1) change the raw message before Discord parses its markdown
       patches.push(
-        before("generate", RowManager.prototype, ([data]) => {
-          if (!data || data.rowType !== 1 || !data.message) return;
-          try { handle(data.message); } catch (e) {}
+        before("dispatch", FluxDispatcher, ([event]) => {
+          try {
+            if (!event || !event.type) return;
+            if ((event.type === "MESSAGE_CREATE" || event.type === "MESSAGE_UPDATE") && event.message) {
+              processRawMessage(event.message, event.channelId);
+            } else if (event.type === "LOAD_MESSAGES_SUCCESS" && Array.isArray(event.messages)) {
+              for (const m of event.messages) processRawMessage(m, event.channelId);
+            }
+          } catch (e) {}
         })
       );
+ 
+      // 2) fallback for messages that were already loaded before the plugin started
+      try {
+        const RowManager = findByName("RowManager");
+        if (RowManager) {
+          patches.push(
+            before("generate", RowManager.prototype, ([data]) => {
+              if (!data || data.rowType !== 1 || !data.message) return;
+              try { processRawMessage(data.message); } catch (e) {}
+            })
+          );
+        }
+      } catch (e) {}
+ 
+      patchHoldMenu();
+      patchDoubleTap();
+      toast("Korrektor loaded");
     },
     onUnload() {
       patches.forEach((u) => u());
