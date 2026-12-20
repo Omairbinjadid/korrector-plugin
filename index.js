@@ -4,17 +4,17 @@
   const TIMEOUT_MS = 10000;   // max wait for the server: 10s
   const MAX_LEN = 1000;
   const DOUBLE_TAP_MS = 450;  // two taps on the same message within this time = show original
- 
+
   const { findByName, findByProps } = vendetta.metro;
   const { before, after } = vendetta.patcher;
   const { FluxDispatcher, React, ReactNative } = vendetta.metro.common;
- 
+
   // skip messages with mentions, custom emoji, links, code (server would mangle them)
   const SKIP = /<[@#:a\/][^>]*>|https?:\/\/|`|@everyone|@here/;
   const eligible = (t) =>
     typeof t === "string" && t.length >= 3 && t.length <= MAX_LEN &&
     /[A-Za-z\u00C0-\u00FF]{2}/.test(t) && !SKIP.test(t);
- 
+
   const cache = new Map();    // original text -> info
   const fixes = new Map();    // message id -> { orig, info }
   const pending = new Set();  // message ids being requested
@@ -22,14 +22,14 @@
   let warned = false;
   let lastTap = { id: null, t: 0 };
   const patches = [];
- 
+
   function toast(text) {
     try { vendetta.ui.toasts.showToast(text); } catch (e) {}
   }
- 
+
   // bold + underline in Discord's own markdown (words with markdown chars are left alone)
   const highlightWord = (w) => (/[_*~|\\]/.test(w) ? w : "__**" + w + "**__");
- 
+
   // ---- diff: which words changed? ----
   function analyse(orig, plain) {
     const a = orig.trim().split(/\s+/).filter(Boolean);
@@ -60,7 +60,7 @@
       .join("");
     return { a, b, sameA, sameB, shown, plain };
   }
- 
+
   async function ask(text) {
     const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = setTimeout(() => ctl && ctl.abort(), TIMEOUT_MS);
@@ -79,7 +79,7 @@
       clearTimeout(timer);
     }
   }
- 
+
   function makeInfo(orig, fixedText) {
     fixedText = (fixedText || "").trim() || orig;
     if (fixedText === orig) return { shown: orig, changed: false };
@@ -87,7 +87,7 @@
     info.changed = true;
     return info;
   }
- 
+
   // push the marked-up text into Discord's store so it re-parses the markdown
   function rerender(msg, shownText) {
     try {
@@ -105,7 +105,7 @@
       console.log("[Korrektor] rerender failed", e);
     }
   }
- 
+
   function request(msg) {
     const id = msg.id;
     const orig = msg.content;
@@ -126,7 +126,7 @@
       })
       .finally(() => pending.delete(id));
   }
- 
+
   // ---- runs on raw messages BEFORE Discord parses their markdown ----
   function processRawMessage(msg, channelId) {
     if (!msg || typeof msg.content !== "string" || !msg.id) return;
@@ -152,13 +152,13 @@
       guild_id: msg.guild_id || msg.guildId,
     });
   }
- 
+
   // ---- the cute popup ----
   const C = {
     card: "#1c0a12", border: "#ff6b8b", text: "#ffe3ea", dim: "#b88a96",
     badBg: "#4a1626", bad: "#ff7a95", goodBg: "#12372c", good: "#7ff0c3", pill: "#ff6b8b",
   };
-  function Card({ e, close }) {
+  function Card({ e, close, showCloseBtn }) {
     const { View, Text, TouchableOpacity } = ReactNative;
     const h = React.createElement;
     const info = e.info;
@@ -176,39 +176,67 @@
         borderWidth: 1.5, borderColor: C.border, padding: 20,
       },
     },
-      h(TouchableOpacity, { onPress: close, style: { position: "absolute", right: 14, top: 10, padding: 6, zIndex: 2 } },
+      showCloseBtn !== false && h(TouchableOpacity, { onPress: close, style: { position: "absolute", right: 14, top: 10, padding: 6, zIndex: 2 } },
         h(Text, { style: { color: C.dim, fontSize: 20 } }, "\u00D7")),
       h(Text, { style: { color: C.pill, fontSize: 16, fontWeight: "700", textAlign: "center", marginBottom: 14 } }, "\u2727  original  \u2727"),
       label("you wrote"),
       h(Text, { style: { fontSize: 16, lineHeight: 24, marginBottom: 16 } }, words(info.a, info.sameA, false)),
       label("fixed \u2713"),
       h(Text, { style: { fontSize: 16, lineHeight: 24, marginBottom: 18 } }, words(info.b, info.sameB, true)),
-      h(TouchableOpacity, {
+      showCloseBtn !== false && h(TouchableOpacity, {
         onPress: close,
         style: { alignSelf: "center", backgroundColor: C.pill, borderRadius: 999, paddingVertical: 8, paddingHorizontal: 26 },
       }, h(Text, { style: { color: "#2a0a14", fontWeight: "700" } }, "ok \u2661")));
   }
- 
+
   function openCard(e) {
+    const h = React.createElement;
+    const plainText = "You wrote:\n" + e.orig + "\n\nFixed:\n" + e.info.plain;
+
+    // 1) the styled card inside Kettu's confirmation alert (stays until you tap ok)
+    try {
+      const alerts = vendetta.ui.alerts;
+      if (alerts && typeof alerts.showConfirmationAlert === "function") {
+        const card = h(Card, { e, close: () => {}, showCloseBtn: false });
+        alerts.showConfirmationAlert({
+          title: "\u2727  original  \u2727",
+          content: card,
+          children: card,
+          confirmText: "ok \u2661",
+          onConfirm: () => {},
+          isDismissable: true,
+        });
+        return;
+      }
+    } catch (x) {
+      console.log("[Korrektor] styled alert failed", String(x));
+    }
+
+    // 2) openAlert with the card (closes by itself after 10s)
     try {
       const AA = findByProps("openAlert", "dismissAlert");
       const key = "korrektor-card";
       const close = () => { try { AA.dismissAlert(key); } catch (x) {} };
-      AA.openAlert(key, React.createElement(Card, { e, close }));
+      AA.openAlert(key, h(Card, { e, close }));
+      setTimeout(close, 10000);
+      return;
     } catch (x) {
-      try {
-        vendetta.ui.alerts.showConfirmationAlert({
-          title: "Original message", content: e.orig, confirmText: "OK", onConfirm: () => {}, isDismissable: true,
-        });
-      } catch (y) { toast("Original: " + e.orig); }
+      console.log("[Korrektor] openAlert failed", String(x));
     }
+
+    // 3) plain text alert: you wrote / fixed
+    try {
+      vendetta.ui.alerts.showConfirmationAlert({
+        title: "Original vs fixed", content: plainText, confirmText: "OK", onConfirm: () => {}, isDismissable: true,
+      });
+    } catch (y) { toast("Original: " + e.orig); }
   }
- 
+
   function entryOf(message) {
     const e = message && fixes.get(message.id);
     return e && e.info.changed ? e : null;
   }
- 
+
   // ---- double tap a corrected message -> original ----
   function checkDoubleTap(id) {
     if (!id || !fixes.has(id)) return;
@@ -247,7 +275,7 @@
       toast("Korrektor: double tap not available (use hold menu)");
     }
   }
- 
+
   // ---- hold menu: "Show original" row ----
   function patchHoldMenu() {
     let Sheet;
@@ -285,7 +313,7 @@
       })
     );
   }
- 
+
   return {
     onLoad() {
       // 1) change the raw message before Discord parses its markdown
@@ -301,7 +329,7 @@
           } catch (e) {}
         })
       );
- 
+
       // 2) fallback for messages that were already loaded before the plugin started
       try {
         const RowManager = findByName("RowManager");
@@ -314,7 +342,7 @@
           );
         }
       } catch (e) {}
- 
+
       patchHoldMenu();
       patchDoubleTap();
       toast("Korrektor loaded");
@@ -328,4 +356,3 @@
     },
   };
 })()
- 
