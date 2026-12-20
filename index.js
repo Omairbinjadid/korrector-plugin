@@ -120,6 +120,8 @@
         const info = makeInfo(orig, fixedText);
         cache.set(orig, info);
         if (cache.size > 2000) cache.delete(cache.keys().next().value);
+        const prev = fixes.get(id);
+        if (prev && prev.n) return; // a row request already decided this message
         fixes.set(id, { orig, info });
         if (info.changed) rerender(msg, info.shown);
       })
@@ -135,6 +137,8 @@
   const MAX_CONTEXT = 100;      // how many earlier messages of the same person to send along (whole row)
   const CONTEXT_WINDOW_MS = Infinity; // no time limit: a row from one person counts as one text until someone else writes
   const runs = new Map();       // channel id -> { aid, items } : the current row of messages from one person
+  const DEBOUNCE_MS = 700;      // live messages: wait this long after the last message of a row, then send the row once
+  const rowTimers = new Map();  // first message id of a row -> timer
   const cmpId = (a, b) => (a.length !== b.length ? a.length - b.length : a < b ? -1 : a > b ? 1 : 0);
   const timeOf = (m) => { try { const t = new Date(m.timestamp).getTime(); return isNaN(t) ? null : t; } catch (e) { return null; } };
  
@@ -236,7 +240,20 @@
     const key = items.map((i) => i.orig).join("\n");
     const lines = bcache.get(key);
     if (lines) applyBatch(items, lines, false, msg, true);
+    else if (live) scheduleBatch(msg, items, key);
     else requestBatch(msg, items, live, key);
+  }
+ 
+  // live messages: one request per row, sent after a short pause instead of one per message
+  function scheduleBatch(msg, items, key) {
+    const rowKey = items[0].id;
+    const old = rowTimers.get(rowKey);
+    if (old) clearTimeout(old);
+    const last = { id: msg.id, content: msg.content };
+    rowTimers.set(rowKey, setTimeout(() => {
+      rowTimers.delete(rowKey);
+      requestBatch(last, items, true, key);
+    }, DEBOUNCE_MS));
   }
  
   // loaded history: group each row of messages from one person and send it as one text
@@ -524,6 +541,8 @@
       patches.length = 0;
       cache.clear();
       bcache.clear();
+      rowTimers.forEach((t) => clearTimeout(t));
+      rowTimers.clear();
       runs.clear();
       fixes.clear();
       pending.clear();
