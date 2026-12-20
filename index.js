@@ -5,7 +5,9 @@
   const MAX_LEN = 1000;
   const DOUBLE_TAP_MS = 450;  // two taps on the same message within this time = show original
 
-  const { findByName, findByProps } = vendetta.metro;
+  const { findByName, findByProps, findByStoreName } = vendetta.metro;
+  let MessageStore = null;
+  try { MessageStore = findByStoreName("MessageStore"); } catch (e) {}
   const { before, after } = vendetta.patcher;
   const { FluxDispatcher, React, ReactNative } = vendetta.metro.common;
 
@@ -18,6 +20,7 @@
   const cache = new Map();    // original text -> info
   const fixes = new Map();    // message id -> { orig, info }
   const pending = new Set();  // message ids being requested
+  const bcache = new Map();   // joined multi-message text -> corrected lines
   let failUntil = 0;
   let warned = false;
   let lastTap = { id: null, t: 0 };
@@ -127,8 +130,98 @@
       .finally(() => pending.delete(id));
   }
 
+  // ---- context: earlier messages in a row from the same person ("der" + "auto") ----
+  const MAX_CONTEXT = 3;        // how many earlier messages to send along
+  const CONTEXT_WINDOW_MS = 120000; // only messages within 2 minutes of each other
+  const cmpId = (a, b) => (a.length !== b.length ? a.length - b.length : a < b ? -1 : a > b ? 1 : 0);
+  const timeOf = (m) => { try { const t = new Date(m.timestamp).getTime(); return isNaN(t) ? null : t; } catch (e) { return null; } };
+
+  function priorsOf(msg, channelId, extra) {
+    const cid = msg.channel_id || msg.channelId || channelId;
+    const aid = msg.author && msg.author.id;
+    if (!cid || !aid || /\n/.test(msg.content)) return [];
+    const all = new Map();
+    try {
+      const col = MessageStore && MessageStore.getMessages(cid);
+      const arr = col ? (col.toArray ? col.toArray() : col._array || []) : [];
+      arr.forEach((m) => all.set(m.id, m));
+    } catch (e) {}
+    (extra || []).forEach((m) => { if (m && m.id) all.set(m.id, m); });
+    const list = Array.from(all.values())
+      .filter((m) => cmpId(m.id, msg.id) < 0)
+      .sort((x, y) => cmpId(y.id, x.id));
+    const tMsg = timeOf(msg);
+    const out = [];
+    for (const m of list) {
+      if (!(m.author && m.author.id === aid)) break;
+      const f = fixes.get(m.id);
+      const orig = f ? f.orig : m.content;
+      if (!eligible(orig) || /\n/.test(orig)) break;
+      const tm = timeOf(m);
+      if (tMsg !== null && tm !== null && Math.abs(tMsg - tm) > CONTEXT_WINDOW_MS) break;
+      out.unshift({ id: m.id, orig, channel_id: cid, guild_id: m.guild_id || m.guildId || msg.guild_id || msg.guildId });
+      if (out.length >= MAX_CONTEXT) break;
+    }
+    return out;
+  }
+
+  // apply corrected lines to the messages of one batch
+  function applyBatch(items, lines, live, rawMsg, sync) {
+    items.forEach((it, i) => {
+      const cur = i === items.length - 1;
+      if (!cur && !live) return; // earlier messages only get updated for live messages
+      const info = makeInfo(it.orig, lines[i]);
+      const prev = fixes.get(it.id);
+      const prevShown = prev ? prev.info.shown : it.orig;
+      fixes.set(it.id, { orig: it.orig, info });
+      if (cur && sync) {
+        if (info.changed) rawMsg.content = info.shown;
+      } else if (info.shown !== prevShown) {
+        rerender(it, info.shown);
+      }
+    });
+  }
+
+  async function requestBatch(msg, items, live, key) {
+    if (!msg.id || pending.has(msg.id) || Date.now() < failUntil) return;
+    pending.add(msg.id);
+    try {
+      const out = await ask(key);
+      let lines = out.split(/\r?\n/);
+      if (lines.length === items.length) {
+        bcache.set(key, lines);
+        if (bcache.size > 500) bcache.delete(bcache.keys().next().value);
+        applyBatch(items, lines, live, null, false);
+      } else {
+        // server merged the lines: fix only this message on its own
+        console.log("[Korrektor] server changed line count, using single message");
+        const single = await ask(msg.content);
+        lines = items.map((it, i) => (i === items.length - 1 ? single : it.orig));
+        applyBatch(items, lines, false, null, false);
+      }
+    } catch (e) {
+      failUntil = Date.now() + 15000;
+      console.log("[Korrektor] server error", String(e));
+      if (!warned) { warned = true; toast("Korrektor: server not reachable"); }
+    } finally {
+      pending.delete(msg.id);
+    }
+  }
+
+  function handleBatch(msg, priors, channelId, live) {
+    const items = priors.concat([{
+      id: msg.id, orig: msg.content,
+      channel_id: msg.channel_id || msg.channelId || channelId,
+      guild_id: msg.guild_id || msg.guildId,
+    }]);
+    const key = items.map((i) => i.orig).join("\n");
+    const lines = bcache.get(key);
+    if (lines) applyBatch(items, lines, live, msg, true);
+    else requestBatch(msg, items, live, key);
+  }
+
   // ---- runs on raw messages BEFORE Discord parses their markdown ----
-  function processRawMessage(msg, channelId) {
+  function processRawMessage(msg, channelId, extra, live) {
     if (!msg || typeof msg.content !== "string" || !msg.id) return;
     const e = fixes.get(msg.id);
     if (e) {
@@ -139,6 +232,8 @@
       fixes.delete(msg.id); // message was really edited -> check again
     }
     if (!eligible(msg.content)) return;
+    const priors = priorsOf(msg, channelId, extra);
+    if (priors.length) { handleBatch(msg, priors, channelId, !!live); return; }
     const c = cache.get(msg.content);
     if (c !== undefined) {
       fixes.set(msg.id, { orig: msg.content, info: c });
@@ -322,9 +417,9 @@
           try {
             if (!event || !event.type) return;
             if ((event.type === "MESSAGE_CREATE" || event.type === "MESSAGE_UPDATE") && event.message) {
-              processRawMessage(event.message, event.channelId);
+              processRawMessage(event.message, event.channelId, null, event.type === "MESSAGE_CREATE");
             } else if (event.type === "LOAD_MESSAGES_SUCCESS" && Array.isArray(event.messages)) {
-              for (const m of event.messages) processRawMessage(m, event.channelId);
+              for (const m of event.messages) processRawMessage(m, event.channelId, event.messages, false);
             }
           } catch (e) {}
         })
@@ -351,6 +446,7 @@
       patches.forEach((u) => u());
       patches.length = 0;
       cache.clear();
+      bcache.clear();
       fixes.clear();
       pending.clear();
     },
