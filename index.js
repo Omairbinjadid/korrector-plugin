@@ -4,19 +4,19 @@
   const TIMEOUT_MS = 10000;   // max wait for the server: 10s
   const MAX_LEN = 1000;
   const DOUBLE_TAP_MS = 450;  // two taps on the same message within this time = show original
-
+ 
   const { findByName, findByProps, findByStoreName } = vendetta.metro;
   let MessageStore = null;
   try { MessageStore = findByStoreName("MessageStore"); } catch (e) {}
   const { before, after } = vendetta.patcher;
   const { FluxDispatcher, React, ReactNative } = vendetta.metro.common;
-
+ 
   // skip messages with mentions, custom emoji, links, code (server would mangle them)
   const SKIP = /<[@#:a\/][^>]*>|https?:\/\/|`|@everyone|@here/;
   const eligible = (t) =>
     typeof t === "string" && t.length >= 3 && t.length <= MAX_LEN &&
     /[A-Za-z\u00C0-\u00FF]{2}/.test(t) && !SKIP.test(t);
-
+ 
   const cache = new Map();    // original text -> info
   const fixes = new Map();    // message id -> { orig, info }
   const pending = new Set();  // message ids being requested
@@ -25,14 +25,14 @@
   let warned = false;
   let lastTap = { id: null, t: 0 };
   const patches = [];
-
+ 
   function toast(text) {
     try { vendetta.ui.toasts.showToast(text); } catch (e) {}
   }
-
+ 
   // bold + underline in Discord's own markdown (words with markdown chars are left alone)
   const highlightWord = (w) => (/[_*~|\\]/.test(w) ? w : "__**" + w + "**__");
-
+ 
   // ---- diff: which words changed? ----
   function analyse(orig, plain) {
     const a = orig.trim().split(/\s+/).filter(Boolean);
@@ -63,7 +63,7 @@
       .join("");
     return { a, b, sameA, sameB, shown, plain };
   }
-
+ 
   async function ask(text) {
     const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = setTimeout(() => ctl && ctl.abort(), TIMEOUT_MS);
@@ -82,7 +82,7 @@
       clearTimeout(timer);
     }
   }
-
+ 
   function makeInfo(orig, fixedText) {
     fixedText = (fixedText || "").trim() || orig;
     if (fixedText === orig) return { shown: orig, changed: false };
@@ -90,7 +90,7 @@
     info.changed = true;
     return info;
   }
-
+ 
   // push the marked-up text into Discord's store so it re-parses the markdown
   function rerender(msg, shownText) {
     try {
@@ -108,7 +108,7 @@
       console.log("[Korrektor] rerender failed", e);
     }
   }
-
+ 
   function request(msg) {
     const id = msg.id;
     const orig = msg.content;
@@ -129,13 +129,13 @@
       })
       .finally(() => pending.delete(id));
   }
-
+ 
   // ---- context: earlier messages in a row from the same person ("der" + "auto") ----
   const MAX_CONTEXT = 3;        // how many earlier messages to send along
   const CONTEXT_WINDOW_MS = 120000; // only messages within 2 minutes of each other
   const cmpId = (a, b) => (a.length !== b.length ? a.length - b.length : a < b ? -1 : a > b ? 1 : 0);
   const timeOf = (m) => { try { const t = new Date(m.timestamp).getTime(); return isNaN(t) ? null : t; } catch (e) { return null; } };
-
+ 
   function priorsOf(msg, channelId, extra) {
     const cid = msg.channel_id || msg.channelId || channelId;
     const aid = msg.author && msg.author.id;
@@ -164,7 +164,7 @@
     }
     return out;
   }
-
+ 
   // apply corrected lines to the messages of one batch
   function applyBatch(items, lines, live, rawMsg, sync) {
     items.forEach((it, i) => {
@@ -181,23 +181,35 @@
       }
     });
   }
-
+ 
+  // cut the corrected text back into one piece per message, using each message's word count
+  function splitByWordCount(items, corrected) {
+    const words = corrected.trim().split(/\s+/).filter(Boolean);
+    const counts = items.map((it) => it.orig.trim().split(/\s+/).filter(Boolean).length);
+    if (words.length !== counts.reduce((a, b) => a + b, 0)) return null;
+    const out = [];
+    let idx = 0;
+    for (const c of counts) { out.push(words.slice(idx, idx + c).join(" ")); idx += c; }
+    return out;
+  }
+ 
   async function requestBatch(msg, items, live, key) {
     if (!msg.id || pending.has(msg.id) || Date.now() < failUntil) return;
     pending.add(msg.id);
     try {
-      const out = await ask(key);
-      let lines = out.split(/\r?\n/);
-      if (lines.length === items.length) {
+      // joined with spaces so the server reads "der auto" as one phrase
+      const out = await ask(items.map((i) => i.orig.trim()).join(" "));
+      const lines = splitByWordCount(items, out);
+      if (lines) {
         bcache.set(key, lines);
         if (bcache.size > 500) bcache.delete(bcache.keys().next().value);
         applyBatch(items, lines, live, null, false);
       } else {
-        // server merged the lines: fix only this message on its own
-        console.log("[Korrektor] server changed line count, using single message");
+        // word count changed, can't split reliably: fix only this message on its own
+        console.log("[Korrektor] word count changed, using single message");
         const single = await ask(msg.content);
-        lines = items.map((it, i) => (i === items.length - 1 ? single : it.orig));
-        applyBatch(items, lines, false, null, false);
+        const only = items.map((it, i) => (i === items.length - 1 ? single : it.orig));
+        applyBatch(items, only, false, null, false);
       }
     } catch (e) {
       failUntil = Date.now() + 15000;
@@ -207,7 +219,7 @@
       pending.delete(msg.id);
     }
   }
-
+ 
   function handleBatch(msg, priors, channelId, live) {
     const items = priors.concat([{
       id: msg.id, orig: msg.content,
@@ -219,7 +231,7 @@
     if (lines) applyBatch(items, lines, live, msg, true);
     else requestBatch(msg, items, live, key);
   }
-
+ 
   // ---- runs on raw messages BEFORE Discord parses their markdown ----
   function processRawMessage(msg, channelId, extra, live) {
     if (!msg || typeof msg.content !== "string" || !msg.id) return;
@@ -247,7 +259,7 @@
       guild_id: msg.guild_id || msg.guildId,
     });
   }
-
+ 
   // ---- the cute popup ----
   const C = {
     card: "#1c0a12", border: "#ff6b8b", text: "#ffe3ea", dim: "#b88a96",
@@ -283,11 +295,11 @@
         style: { alignSelf: "center", backgroundColor: C.pill, borderRadius: 999, paddingVertical: 8, paddingHorizontal: 26 },
       }, h(Text, { style: { color: "#2a0a14", fontWeight: "700" } }, "ok \u2661")));
   }
-
+ 
   function openCard(e) {
     const h = React.createElement;
     const plainText = "You wrote:\n" + e.orig + "\n\nFixed:\n" + e.info.plain;
-
+ 
     // 1) the styled card inside Kettu's confirmation alert (stays until you tap ok)
     try {
       const alerts = vendetta.ui.alerts;
@@ -306,7 +318,7 @@
     } catch (x) {
       console.log("[Korrektor] styled alert failed", String(x));
     }
-
+ 
     // 2) openAlert with the card (closes by itself after 10s)
     try {
       const AA = findByProps("openAlert", "dismissAlert");
@@ -318,7 +330,7 @@
     } catch (x) {
       console.log("[Korrektor] openAlert failed", String(x));
     }
-
+ 
     // 3) plain text alert: you wrote / fixed
     try {
       vendetta.ui.alerts.showConfirmationAlert({
@@ -326,12 +338,12 @@
       });
     } catch (y) { toast("Original: " + e.orig); }
   }
-
+ 
   function entryOf(message) {
     const e = message && fixes.get(message.id);
     return e && e.info.changed ? e : null;
   }
-
+ 
   // ---- double tap a corrected message -> original ----
   function checkDoubleTap(id) {
     if (!id || !fixes.has(id)) return;
@@ -370,7 +382,7 @@
       toast("Korrektor: double tap not available (use hold menu)");
     }
   }
-
+ 
   // ---- hold menu: "Show original" row ----
   function patchHoldMenu() {
     let Sheet;
@@ -408,7 +420,7 @@
       })
     );
   }
-
+ 
   return {
     onLoad() {
       // 1) change the raw message before Discord parses its markdown
@@ -424,7 +436,7 @@
           } catch (e) {}
         })
       );
-
+ 
       // 2) fallback for messages that were already loaded before the plugin started
       try {
         const RowManager = findByName("RowManager");
@@ -437,7 +449,7 @@
           );
         }
       } catch (e) {}
-
+ 
       patchHoldMenu();
       patchDoubleTap();
       toast("Korrektor loaded");
@@ -452,3 +464,4 @@
     },
   };
 })()
+ 
