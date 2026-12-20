@@ -3,11 +3,12 @@
   const SERVER = "https://fedora.tail6838a9.ts.net/correct";
   const TIMEOUT_MS = 8000;
   const MAX_LEN = 1000;
-  const SHOW_ORIGINAL = true; // tap the black bar under a corrected message to see what was written
+  const SHOW_ORIGINAL = false; // true = also add a tap-to-reveal black bar with the original under each corrected message
 
   const { findByName } = vendetta.metro;
-  const { before } = vendetta.patcher;
-  const { FluxDispatcher } = vendetta.metro.common;
+  const { before, after } = vendetta.patcher;
+  const { FluxDispatcher, React } = vendetta.metro.common;
+  const { findByProps } = vendetta.metro;
 
   // skip messages with mentions, custom emoji, links, code (server would mangle them)
   const SKIP = /<[@#:a\/][^>]*>|https?:\/\/|`|@everyone|@here/;
@@ -132,6 +133,65 @@
     request(msg);
   }
 
+
+  // ---- hold a corrected message -> show the original ----
+  function originalOf(message) {
+    const e = message && fixes.get(message.id);
+    return e && e.fixed !== e.orig ? e.orig : null;
+  }
+  function showOriginal(orig) {
+    try {
+      vendetta.ui.alerts.showConfirmationAlert({
+        title: "Original message",
+        content: orig,
+        confirmText: "OK",
+        onConfirm: () => {},
+        isDismissable: true,
+      });
+    } catch (e) {
+      toast("Original: " + orig);
+    }
+  }
+  function patchHoldMenu() {
+    let Sheet;
+    try { Sheet = findByProps("openLazy", "hideActionSheet"); } catch (e) {}
+    if (!Sheet) return;
+    patches.push(
+      before("openLazy", Sheet, ([component, key, args]) => {
+        try {
+          if (key !== "MessageLongPressActionSheet") return;
+          const orig = originalOf(args && args.message);
+          if (!orig) return;
+          toast("Original: " + orig); // always works
+          // best effort: add a "Show original" row into the menu
+          if (!component || typeof component.then !== "function") return;
+          component.then((instance) => {
+            try {
+              const unpatch = after("default", instance, (_, res) => {
+                try {
+                  React.useEffect(() => () => { unpatch(); }, []);
+                  const rows = vendetta.utils.findInReactTree(res, (x) =>
+                    Array.isArray(x) && x.some((el) => el && el.props &&
+                      (el.props.message === "Copy Text" || el.props.label === "Copy Text")));
+                  if (!rows) return;
+                  const idx = rows.findIndex((el) => el && el.props &&
+                    (el.props.message === "Copy Text" || el.props.label === "Copy Text"));
+                  const base = rows[idx];
+                  rows.splice(idx + 1, 0, React.cloneElement(base, {
+                    key: "korrektor-original",
+                    message: "Show original",
+                    label: "Show original",
+                    onPress: () => { try { Sheet.hideActionSheet(); } catch (e) {} showOriginal(orig); },
+                  }));
+                } catch (e) {}
+              });
+            } catch (e) {}
+          });
+        } catch (e) {}
+      })
+    );
+  }
+
   return {
     onLoad() {
       const RowManager = findByName("RowManager");
@@ -141,6 +201,7 @@
         return;
       }
       toast("Korrektor loaded");
+      patchHoldMenu();
       patches.push(
         before("generate", RowManager.prototype, ([data]) => {
           if (!data || data.rowType !== 1 || !data.message) return;
