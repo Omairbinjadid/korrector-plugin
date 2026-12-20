@@ -168,14 +168,17 @@
   }
  
   // apply corrected lines to the messages of one batch
-  function applyBatch(items, lines, live, rawMsg, sync) {
+  // onlyLast: update just the newest message (used when the reply could not be split)
+  function applyBatch(items, lines, onlyLast, rawMsg, sync) {
+    const n = onlyLast ? 1 : items.length;
     items.forEach((it, i) => {
       const cur = i === items.length - 1;
-      if (!cur && !live) return; // earlier messages only get updated for live messages
-      const info = makeInfo(it.orig, lines[i]);
+      if (onlyLast && !cur) return;
       const prev = fixes.get(it.id);
+      if (prev && (prev.n || 0) > n) return; // a batch with more context already decided this message
+      const info = makeInfo(it.orig, lines[i]);
       const prevShown = prev ? prev.info.shown : it.orig;
-      fixes.set(it.id, { orig: it.orig, info });
+      fixes.set(it.id, { orig: it.orig, info, n });
       if (cur && sync) {
         if (info.changed) rawMsg.content = info.shown;
       } else if (info.shown !== prevShown) {
@@ -207,13 +210,13 @@
       if (lines) {
         bcache.set(key, lines);
         if (bcache.size > 500) bcache.delete(bcache.keys().next().value);
-        applyBatch(items, lines, live, null, false);
+        applyBatch(items, lines, false, null, false);
       } else {
         // word count changed, can't split reliably: fix only this message on its own
         console.log("[Korrektor] word count changed, using single message");
         const single = await ask(msg.content);
         const only = items.map((it, i) => (i === items.length - 1 ? single : it.orig));
-        applyBatch(items, only, false, null, false);
+        applyBatch(items, only, true, null, false);
       }
     } catch (e) {
       failUntil = Date.now() + 15000;
@@ -232,7 +235,7 @@
     }]);
     const key = items.map((i) => i.orig).join("\n");
     const lines = bcache.get(key);
-    if (lines) applyBatch(items, lines, live, msg, true);
+    if (lines) applyBatch(items, lines, false, msg, true);
     else requestBatch(msg, items, live, key);
   }
  
@@ -253,7 +256,7 @@
         if (lines) {
           chunk.forEach((it, i) => {
             const info = makeInfo(it.orig, lines[i]);
-            fixes.set(it.id, { orig: it.orig, info });
+            fixes.set(it.id, { orig: it.orig, info, n: chunk.length });
             if (info.changed) it.msg.content = info.shown;
           });
         } else {
