@@ -3,12 +3,11 @@
   const SERVER = "https://fedora.tail6838a9.ts.net/correct";
   const TIMEOUT_MS = 8000;
   const MAX_LEN = 1000;
-  const SHOW_ORIGINAL = false; // true = also add a tap-to-reveal black bar with the original under each corrected message
+  const SHOW_ORIGINAL = false; // true = also add a tap-to-reveal black bar under each corrected message
 
-  const { findByName } = vendetta.metro;
+  const { findByName, findByProps } = vendetta.metro;
   const { before, after } = vendetta.patcher;
-  const { FluxDispatcher, React } = vendetta.metro.common;
-  const { findByProps } = vendetta.metro;
+  const { FluxDispatcher, React, ReactNative } = vendetta.metro.common;
 
   // skip messages with mentions, custom emoji, links, code (server would mangle them)
   const SKIP = /<[@#:a\/][^>]*>|https?:\/\/|`|@everyone|@here/;
@@ -16,45 +15,48 @@
     typeof t === "string" && t.length >= 3 && t.length <= MAX_LEN &&
     /[A-Za-z\u00C0-\u00FF]{2}/.test(t) && !SKIP.test(t);
 
-  const cache = new Map();    // original text -> corrected text
-  const fixes = new Map();    // message id -> { orig, fixed }
+  const cache = new Map();    // original text -> info
+  const fixes = new Map();    // message id -> { orig, info }
   const pending = new Set();  // message ids being requested
-  let failUntil = 0;          // server down: stop hammering it for a bit
-  const patches = [];
+  let failUntil = 0;
   let warned = false;
+  const patches = [];
+
   function toast(text) {
     try { vendetta.ui.toasts.showToast(text); } catch (e) {}
   }
 
-  // underline changed words using Discord's own __underline__ markdown
-  function mark(orig, fixed) {
+  // ---- diff: which words changed? ----
+  function analyse(orig, plain) {
     const a = orig.trim().split(/\s+/).filter(Boolean);
-    const parts = fixed.split(/(\s+)/);
+    const parts = plain.split(/(\s+)/);
     const b = parts.filter((p) => p && !/^\s+$/.test(p));
     const n = a.length, m = b.length;
-    const same = new Set();
+    const sameA = new Set(), sameB = new Set();
     if (n * m > 40000) {
-      b.forEach((t, i) => { if (a[i] === t) same.add(i); });
+      b.forEach((t, i) => { if (a[i] === t) { sameA.add(i); sameB.add(i); } });
     } else {
       const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
       for (let i = n - 1; i >= 0; i--)
         for (let j = m - 1; j >= 0; j--)
           dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
       for (let i = 0, j = 0; i < n && j < m; ) {
-        if (a[i] === b[j]) { same.add(j); i++; j++; }
+        if (a[i] === b[j]) { sameA.add(i); sameB.add(j); i++; j++; }
         else if (dp[i + 1][j] >= dp[i][j + 1]) i++;
         else j++;
       }
     }
+    // text shown in chat: changed words underlined (Discord's own __underline__)
     let k = -1;
-    return parts
+    const shown = parts
       .map((p) => {
         if (!p || /^\s+$/.test(p)) return p;
         k++;
-        if (same.has(k) || /[_*~|]/.test(p)) return p;
+        if (sameB.has(k) || /[_*~|]/.test(p)) return p;
         return "__" + p + "__";
       })
       .join("");
+    return { a, b, sameA, sameB, shown, plain };
   }
 
   async function ask(text) {
@@ -92,22 +94,27 @@
     }
   }
 
+  function makeInfo(orig, fixedText) {
+    fixedText = (fixedText || "").trim() || orig;
+    if (fixedText === orig) return { shown: orig, changed: false };
+    const info = analyse(orig, fixedText);
+    info.changed = true;
+    if (SHOW_ORIGINAL && !/[|\n]/.test(orig)) info.shown += "\n||" + orig + "||";
+    return info;
+  }
+
   function request(msg) {
     const id = msg.id;
     const orig = msg.content;
     if (pending.has(id) || Date.now() < failUntil) return;
     pending.add(id);
     ask(orig)
-      .then((fixed) => {
-        fixed = (fixed || "").trim() || orig;
-        if (fixed !== orig) {
-          fixed = mark(orig, fixed);
-          if (SHOW_ORIGINAL && !/[|\n]/.test(orig)) fixed += "\n||" + orig + "||";
-        }
-        cache.set(orig, fixed);
+      .then((fixedText) => {
+        const info = makeInfo(orig, fixedText);
+        cache.set(orig, info);
         if (cache.size > 2000) cache.delete(cache.keys().next().value);
-        fixes.set(id, { orig, fixed });
-        if (fixed !== orig) rerender(msg);
+        fixes.set(id, { orig, info });
+        if (info.changed) rerender(msg);
       })
       .catch((e) => {
         failUntil = Date.now() + 15000;
@@ -119,38 +126,75 @@
 
   function handle(msg) {
     const e = fixes.get(msg.id);
-    if (e && (msg.content === e.orig || msg.content === e.fixed)) {
-      if (msg.content !== e.fixed) msg.content = e.fixed; // display only
+    if (e && (msg.content === e.orig || msg.content === e.info.shown)) {
+      if (msg.content !== e.info.shown) msg.content = e.info.shown; // display only
       return;
     }
     if (!eligible(msg.content)) return;
     const c = cache.get(msg.content);
     if (c !== undefined) {
-      fixes.set(msg.id, { orig: msg.content, fixed: c });
-      msg.content = c;
+      fixes.set(msg.id, { orig: msg.content, info: c });
+      msg.content = c.shown;
       return;
     }
     request(msg);
   }
 
-
-  // ---- hold a corrected message -> show the original ----
-  function originalOf(message) {
-    const e = message && fixes.get(message.id);
-    return e && e.fixed !== e.orig ? e.orig : null;
+  // ---- the cute popup ----
+  const C = {
+    card: "#1c0a12", border: "#ff6b8b", text: "#ffe3ea", dim: "#b88a96",
+    badBg: "#4a1626", bad: "#ff7a95", goodBg: "#12372c", good: "#7ff0c3", pill: "#ff6b8b",
+  };
+  function Card({ e, close }) {
+    const { View, Text, TouchableOpacity } = ReactNative;
+    const h = React.createElement;
+    const info = e.info;
+    const words = (tokens, same, goodStyle) =>
+      tokens.map((t, i) =>
+        h(Text, { key: i }, h(Text, {
+          style: same.has(i)
+            ? { color: C.text }
+            : { color: goodStyle ? C.good : C.bad, backgroundColor: goodStyle ? C.goodBg : C.badBg, fontWeight: "700" },
+        }, t), " "));
+    const label = (s) => h(Text, { style: { color: C.dim, fontSize: 12, letterSpacing: 1.2, marginBottom: 6 } }, s);
+    return h(View, {
+      style: {
+        alignSelf: "center", width: 310, backgroundColor: C.card, borderRadius: 24,
+        borderWidth: 1.5, borderColor: C.border, padding: 20,
+      },
+    },
+      h(TouchableOpacity, { onPress: close, style: { position: "absolute", right: 14, top: 10, padding: 6, zIndex: 2 } },
+        h(Text, { style: { color: C.dim, fontSize: 20 } }, "\u00D7")),
+      h(Text, { style: { color: C.pill, fontSize: 16, fontWeight: "700", textAlign: "center", marginBottom: 14 } }, "\u2727  original  \u2727"),
+      label("you wrote"),
+      h(Text, { style: { fontSize: 16, lineHeight: 24, marginBottom: 16 } }, words(info.a, info.sameA, false)),
+      label("fixed \u2713"),
+      h(Text, { style: { fontSize: 16, lineHeight: 24, marginBottom: 18 } }, words(info.b, info.sameB, true)),
+      h(TouchableOpacity, {
+        onPress: close,
+        style: { alignSelf: "center", backgroundColor: C.pill, borderRadius: 999, paddingVertical: 8, paddingHorizontal: 26 },
+      }, h(Text, { style: { color: "#2a0a14", fontWeight: "700" } }, "ok \u2661")));
   }
-  function showOriginal(orig) {
+
+  function openCard(e) {
     try {
-      vendetta.ui.alerts.showConfirmationAlert({
-        title: "Original message",
-        content: orig,
-        confirmText: "OK",
-        onConfirm: () => {},
-        isDismissable: true,
-      });
-    } catch (e) {
-      toast("Original: " + orig);
+      const AA = findByProps("openAlert", "dismissAlert");
+      const key = "korrektor-card";
+      const close = () => { try { AA.dismissAlert(key); } catch (x) {} };
+      AA.openAlert(key, React.createElement(Card, { e, close }));
+    } catch (x) {
+      try {
+        vendetta.ui.alerts.showConfirmationAlert({
+          title: "Original message", content: e.orig, confirmText: "OK", onConfirm: () => {}, isDismissable: true,
+        });
+      } catch (y) { toast("Original: " + e.orig); }
     }
+  }
+
+  // ---- hold a corrected message -> original ----
+  function entryOf(message) {
+    const e = message && fixes.get(message.id);
+    return e && e.info.changed ? e : null;
   }
   function patchHoldMenu() {
     let Sheet;
@@ -160,34 +204,30 @@
       before("openLazy", Sheet, ([component, key, args]) => {
         try {
           if (key !== "MessageLongPressActionSheet") return;
-          const orig = originalOf(args && args.message);
-          if (!orig) return;
-          toast("Original: " + orig); // always works
-          // best effort: add a "Show original" row into the menu
+          const e = entryOf(args && args.message);
+          if (!e) return;
+          toast("Original: " + e.orig);
           if (!component || typeof component.then !== "function") return;
           component.then((instance) => {
             try {
               const unpatch = after("default", instance, (_, res) => {
                 try {
                   React.useEffect(() => () => { unpatch(); }, []);
-                  const rows = vendetta.utils.findInReactTree(res, (x) =>
-                    Array.isArray(x) && x.some((el) => el && el.props &&
-                      (el.props.message === "Copy Text" || el.props.label === "Copy Text")));
+                  const isCopy = (el) => el && el.props && (el.props.message === "Copy Text" || el.props.label === "Copy Text");
+                  const rows = vendetta.utils.findInReactTree(res, (x) => Array.isArray(x) && x.some(isCopy));
                   if (!rows) return;
-                  const idx = rows.findIndex((el) => el && el.props &&
-                    (el.props.message === "Copy Text" || el.props.label === "Copy Text"));
-                  const base = rows[idx];
-                  rows.splice(idx + 1, 0, React.cloneElement(base, {
+                  const idx = rows.findIndex(isCopy);
+                  rows.splice(idx + 1, 0, React.cloneElement(rows[idx], {
                     key: "korrektor-original",
                     message: "Show original",
                     label: "Show original",
-                    onPress: () => { try { Sheet.hideActionSheet(); } catch (e) {} showOriginal(orig); },
+                    onPress: () => { try { Sheet.hideActionSheet(); } catch (x) {} openCard(e); },
                   }));
-                } catch (e) {}
+                } catch (x) {}
               });
-            } catch (e) {}
+            } catch (x) {}
           });
-        } catch (e) {}
+        } catch (x) {}
       })
     );
   }
