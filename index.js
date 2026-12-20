@@ -3,6 +3,7 @@
   const SERVER = "https://fedora.tail6838a9.ts.net/correct";
   const TIMEOUT_MS = 10000;   // max wait for the server: 10s
   const MAX_LEN = 1000;
+  const DEBUG = true;         // shows small toasts about what the batching does (set false when done testing)
   const DOUBLE_TAP_MS = 450;  // two taps on the same message within this time = show original
  
   const { findByName, findByProps, findByStoreName } = vendetta.metro;
@@ -198,7 +199,9 @@
     pending.add(msg.id);
     try {
       // joined with spaces so the server reads "der auto" as one phrase
-      const out = await ask(items.map((i) => i.orig.trim()).join(" "));
+      const sent = items.map((i) => i.orig.trim()).join(" ");
+      const out = await ask(sent);
+      if (DEBUG) toast("sent: " + sent + "  ->  got: " + out);
       const lines = splitByWordCount(items, out);
       if (lines) {
         bcache.set(key, lines);
@@ -246,6 +249,7 @@
     if (!eligible(msg.content)) return;
     const priors = priorsOf(msg, channelId, extra);
     if (priors.length) { handleBatch(msg, priors, channelId, !!live); return; }
+    if (DEBUG && live) toast("no earlier messages found for context");
     const c = cache.get(msg.content);
     if (c !== undefined) {
       fixes.set(msg.id, { orig: msg.content, info: c });
@@ -453,6 +457,7 @@
       patchHoldMenu();
       patchDoubleTap();
       toast("Korrektor loaded");
+      if (DEBUG && !MessageStore) toast("Korrektor: MessageStore not found, no context possible");
     },
     onUnload() {
       patches.forEach((u) => u());
