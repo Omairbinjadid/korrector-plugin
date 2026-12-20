@@ -245,6 +245,7 @@
       patches.push(
         before("generate", RowManager.prototype, ([data]) => {
           if (!data || data.rowType !== 1 || !data.message) return;
+          if (!globalThis.__korrDbg) { globalThis.__korrDbg = true; console.log("[Korrektor] content type:", typeof data.message.content, Array.isArray(data.message.content), Object.keys(data.message).join(",")); }
           try { handle(data.message); } catch (e) {}
         })
       );
